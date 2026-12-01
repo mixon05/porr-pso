@@ -6,7 +6,7 @@ pub const C2: f64 = 1.5;
 pub const EPSILON: f64 = 1e-6;
 pub const MAX_ITER: i32 = 10_000;
 
-pub fn rosenbrock(x: &[f64]) -> f64 {
+pub fn generalized_rosenbrock(x: &[f64]) -> f64 {
     let mut sum = 1.0;
     for i in 1..x.len() {
         sum += 100.0 * (x[i] - x[i - 1].powi(2)).powi(2) + (1.0 - x[i - 1]).powi(2);
@@ -26,9 +26,11 @@ pub fn penalty(x: &[f64]) -> f64 {
     coeff1 + (coeff2 - 0.25).powi(2)
 }
 
-fn vector_norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x.powi(2)).sum::<f64>().sqrt()
+fn max_abs(v: &[f64]) -> f64 {
+    v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max)
 }
+
+
 
 fn update_particle(
     pos: &mut [f64],
@@ -100,7 +102,7 @@ pub fn run_pso_seq(
                 g_best_pos.copy_from_slice(&p_best_positions[start..end]);
             }
         }
-        if vector_norm(&velocities) < EPSILON {
+        if max_abs(&velocities) < EPSILON {
             break;
         }
         if iter > MAX_ITER {

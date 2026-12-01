@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use porr::{penalty, rosenbrock, run_pso_seq};
+use porr::{penalty, generalized_rosenbrock, run_pso_seq};
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -19,7 +19,7 @@ pub struct Args {
 
 #[derive(ValueEnum, Clone, Debug)]
 pub enum Heuristic {
-    Rosenbrock,
+    GeneralizedRosenbrock,
     Penalty,
 }
 
@@ -31,7 +31,7 @@ fn main() {
     } = Args::parse();
 
     let heuristic_fn: fn(x: &[f64]) -> f64 = match heuristic {
-        Heuristic::Rosenbrock => rosenbrock,
+        Heuristic::GeneralizedRosenbrock => generalized_rosenbrock,
         Heuristic::Penalty => penalty,
     };
 
