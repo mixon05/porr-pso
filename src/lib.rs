@@ -1,11 +1,5 @@
 use rand::RngExt;
 
-pub const W: f64 = 0.7;
-pub const C1: f64 = 1.5;
-pub const C2: f64 = 1.5;
-pub const EPSILON: f64 = 1e-6;
-pub const MAX_ITER: i32 = 10_000;
-
 pub fn generalized_rosenbrock(x: &[f64]) -> f64 {
     let mut sum = 1.0;
     for i in 1..x.len() {
