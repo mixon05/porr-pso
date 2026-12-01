@@ -26,27 +26,51 @@ pub fn penalty(x: &[f64]) -> f64 {
     coeff1 + (coeff2 - 0.25).powi(2)
 }
 
-fn max_abs(v: &[f64]) -> f64 {
-    v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max)
+
+#[derive(Debug, Clone)]
+pub struct PsoConfig {
+    pub w: f64,
+    pub c1: f64,
+    pub c2: f64,
+    pub epsilon: f64,
+    pub max_iter: usize,
+    pub init_bounds: (f64, f64),
 }
 
+impl Default for PsoConfig {
+    fn default() -> Self {
+        Self {
+            // Parameters from the implementation from the article
+            w: 0.5,
+            c1: 2.0,
+            c2: 2.0,
+            epsilon: 1e-6,
+            max_iter: 10_000,
+            init_bounds: (-5.0, 5.0),
+        }
+    }
+}
 
-
-fn update_particle(
+fn update_particle<F>(
     pos: &mut [f64],
     vel: &mut [f64],
     p_best_pos: &mut [f64],
     p_best_score: &mut f64,
     g_best_pos: &[f64],
-    heuristic_fn: fn(&[f64]) -> f64,
+    config: &PsoConfig,
+    heuristic_fn: &F,
     rng: &mut impl rand::Rng,
-) {
+) where
+    F: Fn(&[f64]) -> f64,
+{
+    let r1: f64 = rng.random();
+    let r2: f64 = rng.random();
+
     for d in 0..pos.len() {
-        let r1: f64 = rng.random();
-        let r2: f64 = rng.random();
-        vel[d] =
-            W * vel[d] + C1 * r1 * (p_best_pos[d] - pos[d]) + C2 * r2 * (g_best_pos[d] - pos[d]);
-        pos[d] = pos[d] + vel[d];
+        vel[d] = config.w * vel[d]
+            + config.c1 * r1 * (p_best_pos[d] - pos[d])
+            + config.c2 * r2 * (g_best_pos[d] - pos[d]);
+        pos[d] += vel[d];
     }
 
     let score = heuristic_fn(pos);
@@ -56,34 +80,39 @@ fn update_particle(
     }
 }
 
-pub fn run_pso_seq(
+pub fn run_pso_seq<F>(
     num_particles: usize,
     dimensions: usize,
-    heuristic_fn: fn(&[f64]) -> f64,
-) -> (Vec<f64>, f64) {
+    config: &PsoConfig,
+    heuristic_fn: F,
+) -> (Vec<f64>, f64)
+where
+    F: Fn(&[f64]) -> f64,
+{
+    let (low, high) = config.init_bounds;
     let n = num_particles * dimensions;
     let mut rng = rand::rng();
 
-    let mut positions: Vec<f64> = (0..n).map(|_| rng.random_range(-5.0..5.0)).collect();
+    let mut positions: Vec<f64> = (0..n).map(|_| rng.random_range(low..high)).collect();
     let mut velocities = vec![0.0; n];
 
     let mut p_best_positions = positions.clone();
     let mut p_best_scores: Vec<f64> = positions
-        .chunks(dimensions)
-        .map(|pos| heuristic_fn(pos))
+        .chunks_exact(dimensions)
+        .map(&heuristic_fn)
         .collect();
 
     let mut g_best_score = f64::INFINITY;
     let mut g_best_pos = vec![0.0; dimensions];
-    for i in 0..num_particles {
-        if p_best_scores[i] < g_best_score {
-            g_best_score = p_best_scores[i];
+    for (i, &score) in p_best_scores.iter().enumerate() {
+        if score < g_best_score {
+            g_best_score = score;
             g_best_pos.copy_from_slice(&p_best_positions[i * dimensions..(i + 1) * dimensions]);
         }
     }
 
-    let mut iter = 0;
-    loop {
+    for _ in 0..config.max_iter {
+
         for i in 0..num_particles {
             let start = i * dimensions;
             let end = start + dimensions;
@@ -93,22 +122,28 @@ pub fn run_pso_seq(
                 &mut p_best_positions[start..end],
                 &mut p_best_scores[i],
                 &g_best_pos,
-                heuristic_fn,
+                config,
+                &heuristic_fn,
                 &mut rng,
             );
+        }
 
-            if p_best_scores[i] < g_best_score {
-                g_best_score = p_best_scores[i];
-                g_best_pos.copy_from_slice(&p_best_positions[start..end]);
+        let mut best_idx = None;
+        for (i, &score) in p_best_scores.iter().enumerate() {
+            if score < g_best_score {
+                g_best_score = score;
+                best_idx = Some(i);
             }
         }
-        if max_abs(&velocities) < EPSILON {
+        if let Some(i) = best_idx {
+            g_best_pos.copy_from_slice(&p_best_positions[i * dimensions..(i + 1) * dimensions]);
+        }
+
+        if velocities.iter().all(|&v| v.abs() < config.epsilon) {
             break;
         }
-        if iter > MAX_ITER {
-            break;
-        }
-        iter += 1;
+
     }
+
     (g_best_pos, g_best_score)
 }
