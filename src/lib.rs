@@ -710,7 +710,7 @@ pub enum HeuristicId {
 }
 
 // =============================================================================
-// WSPÓLNY PROTOKÓŁ BINARNY (IPC dla procesów oraz RPC po TCP)
+// PROTOKÓŁ BINARNY IPC (KOMUNIKACJA Z PROCESAMI POTOMNYMI)
 // =============================================================================
 
 fn write_u8<W: Write>(w: &mut W, val: u8) -> io::Result<()> {
@@ -757,7 +757,7 @@ fn read_f64_slice<R: Read>(r: &mut R, dst: &mut [f64]) -> io::Result<()> {
     Ok(())
 }
 
-/// Pętla robocza wykonywana w procesie potomnym lub zdalnym serwerze RPC.
+/// Pętla robocza wykonywana w procesie potomnym.
 /// Obsługuje procedury: 1 = Init, 2 = Step, 0 = Stop.
 fn run_worker_loop<R: Read, W: Write>(reader: &mut R, writer: &mut W) {
     let Ok(cmd) = read_u8(reader) else {
@@ -842,7 +842,7 @@ fn run_worker_loop<R: Read, W: Write>(reader: &mut R, writer: &mut W) {
     }
 }
 
-/// Wspólny koordynator rozsyłający wywołania Init/Step/Stop do procesów lub serwerów RPC.
+/// Koordynator rozsyłający polecenia Init/Step/Stop do procesów potomnych.
 fn run_pso_coordinator<R: Read, W: Write>(
     readers: &mut [R],
     writers: &mut [W],
