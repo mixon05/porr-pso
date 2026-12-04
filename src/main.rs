@@ -1,6 +1,13 @@
 use clap::{Parser, ValueEnum};
 use porr::{
-    PsoConfig, PsoResult, generalized_rosenbrock, penalty, run_pso_channels, run_pso_par,
+    PsoConfig, PsoResult,
+    generalized_rosenbrock, penalty,
+    generalized_rosenbrock_grad_norm,
+    generalized_rosenbrock_error_norm,
+    penalty_grad_norm,
+    penalty_error_norm,
+    run_pso_channels,
+    run_pso_par,
     run_pso_seq,
 };
 
@@ -100,12 +107,25 @@ fn main() {
         Heuristic::Penalty => run_with_mode(&args, &config, penalty),
     };
 
+    let (grad_norm, error_norm) = match args.heuristic {
+        Heuristic::GeneralizedRosenbrock => (
+            generalized_rosenbrock_grad_norm(&res.best_pos),
+            generalized_rosenbrock_error_norm(&res.best_pos),
+        ),
+        Heuristic::Penalty => (
+            penalty_grad_norm(&res.best_pos),
+            penalty_error_norm(&res.best_pos),
+        ),
+    };
+
     println!("Mode:          {:?} (threads: {})", args.mode, args.threads);
     println!("Iterations:    {}", res.iterations);
     println!("Best score:    {:.6e}", res.best_score);
     if res.best_pos.len() <= 10 {
         println!("Best pos:      {:.4?}", res.best_pos);
     }
+    println!("Grad norm:     {:.6e}", grad_norm);
+    println!("Error norm:    {:.6e}", error_norm);
     println!("Total time:    {:?}", res.total_time);
     println!("Seq time:      {:?}", res.seq_time);
     println!("Parallel time: {:?}", res.parallel_time);

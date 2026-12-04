@@ -40,6 +40,17 @@ Program wypisuje trzy metryki czasowe oraz liczbę wykonanych iteracji:
 
 > **Uwaga do benchmarków:** PSO jest algorytmem stochastycznym, więc kryterium zbieżności `epsilon` może zatrzymywać różne uruchomienia po innej liczbie iteracji. Aby porównać czyste przyspieszenie obliczeń $S(n, p)$ przy identycznej liczbie operacji, w testach wydajnościowych ustawiaj `-e 0` (wymusza wykonanie dokładnie `-m` iteracji).
 
+## Weryfikacja poprawności wyniku
+
+Po zakończeniu obliczeń i zatrzymaniu pomiaru czasu (bez wpływu na $T(n, p)$) program automatycznie sprawdza poprawność znalezionego rozwiązania $x$, wypisując dwie normy euklidesowe:
+
+* **`Grad norm`** — norma euklidesowa gradientu $\|\nabla f(x)\|_2$, pełniąca rolę residuum warunku koniecznego istnienia minimum ($\nabla f(x^*) = 0$).
+* **`Error norm`** — odległość euklidesowa od analitycznego minimum globalnego $\|x - x^*\|_2$, gdzie:
+  * dla `generalized-rosenbrock`: $x^* = (1, 1, \dots, 1)$,
+  * dla `penalty`: $x^* = (t^*, t^*, \dots, t^*)$, przy czym $t^*$ jest wyznaczane numerycznie (metodą Newtona) jako dodatni pierwiastek równania $2d(t^*)^3 + (10^{-5} - 0.5)t^* - 10^{-5} = 0$.
+
+Wartości obu norm bliskie `0` potwierdzają zbieżność roju do właściwego minimum.
+
 ## Argumenty CLI
 
 | Flaga | Opis | Wartość domyślna |

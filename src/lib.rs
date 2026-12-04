@@ -24,6 +24,54 @@ pub fn penalty(x: &[f64]) -> f64 {
     coeff1 + (coeff2 - 0.25).powi(2)
 }
 
+
+pub fn generalized_rosenbrock_grad_norm(x: &[f64]) -> f64 {
+    if x.len() < 2 {
+        return 0.0;
+    }
+    let mut grad = vec![0.0; x.len()];
+    for i in 1..x.len() {
+        let diff = x[i] - x[i - 1].powi(2);
+        grad[i - 1] += -400.0 * x[i - 1] * diff - 2.0 * (1.0 - x[i - 1]);
+        grad[i] += 200.0 * diff;
+    }
+    grad.iter().map(|&g| g.powi(2)).sum::<f64>().sqrt()
+}
+
+pub fn generalized_rosenbrock_error_norm(x: &[f64]) -> f64 {
+    x.iter().map(|&xi| (xi - 1.0).powi(2)).sum::<f64>().sqrt()
+}
+
+pub fn penalty_grad_norm(x: &[f64]) -> f64 {
+    let sum_sq: f64 = x.iter().map(|&xi| xi.powi(2)).sum();
+    let s = sum_sq - 0.25;
+    x.iter()
+        .map(|&xi| {
+            let g = 2e-5 * (xi - 1.0) + 4.0 * s * xi;
+            g.powi(2)
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+pub fn penalty_error_norm(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    // Dokładna współrzędna minimum z 2*d*t^3 + (1e-5 - 0.5)*t - 1e-5 = 0 (metoda Newtona)
+    let d = x.len() as f64;
+    let mut t_star = 0.5 / d.sqrt();
+    for _ in 0..10 {
+        let f = 2.0 * d * t_star.powi(3) + (1e-5 - 0.5) * t_star - 1e-5;
+        let df = 6.0 * d * t_star.powi(2) + (1e-5 - 0.5);
+        t_star -= f / df;
+    }
+    x.iter()
+        .map(|&xi| (xi - t_star).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
 #[derive(Debug, Clone)]
 pub struct PsoConfig {
     pub w: f64,
