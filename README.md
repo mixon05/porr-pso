@@ -6,13 +6,11 @@ Proceduralna (bezobiektowa) implementacja algorytmu optymalizacji rojem cząstek
 
 * **`seq`** (`run_pso_seq`) — czysta implementacja sekwencyjna stanowiąca punkt odniesienia $T(n, 1)$.
 
-**Etap I (wątki i procesy współbieżne):**
+**Etap I (wątki, procesy współbieżne i kanały):**
 * **`threads`** (`run_pso_par`) — wątki współbieżne (`std::thread::scope`) i pamięć dzielona z podwójnym buforowaniem (*ping-pong*), wyrównaniem linii cache (`#[repr(align(64))]`) oraz hybrydową barierą aktywną (`SpinBarrier`).
 * **`processes`** (`run_pso_processes`) — prawdziwe procesy współbieżne systemu operacyjnego uruchamiane przez `std::process::Command`, komunikujące się z koordynatorem binarnym protokołem przez potoki (`stdin`/`stdout`).
-
-**Etap II (komunikaty i zdalne wywołania):**
 * **`channels`** (`run_pso_channels`) — przesyłanie komunikatów przez kanały (`std::sync::mpsc`) w modelu koordynator–pracownicy (bez `Mutex`, `RwLock` i barier).
-* **`rpc`** (`run_pso_rpc`) — zdalne wywołania procedur (`Init`, `Step`, `Stop`) po sieci TCP (`std::net::TcpStream` / `TcpListener` z `TCP_NODELAY`) na niezależnych serwerach roboczych (lokalnie lub na osobnych maszynach w sieci).
+
 
 ## Funkcje testowe
 
@@ -61,10 +59,8 @@ Wartości obu norm bliskie `0` potwierdzają zbieżność roju do właściwego m
 | `-p, --particles <N>` | Liczba cząstek w roju | *wymagane* |
 | `-d, --dimensions <D>` | Wymiar przestrzeni | *wymagane* |
 | `-f, --heuristic <FN>` | Funkcja celu (`generalized-rosenbrock` \| `penalty`) | *wymagane* |
-| `--mode <MODE>` | Tryb wykonania (`seq` \| `threads` \| `processes` \| `channels` \| `rpc`) | `seq` |
-| `-t, --threads <T>` | Liczba wątków lub procesów (ignorowana dla `seq` i `rpc`) | `1` |
-| `--rpc-server <ADDR>` | Uruchamia proces jako serwer RPC nasłuchujący na `host:port` | *brak* |
-| `--workers <LISTA>` | Adresy serwerów RPC rozdzielone przecinkiem (dla `--mode rpc`) | *brak* |
+| `--mode <MODE>` | Tryb wykonania (`seq` \| `threads` \| `processes` \| `channels`) | `seq` |
+| `-t, --threads <T>` | Liczba wątków lub procesów (ignorowana dla `seq`) | `1` |
 | `-w, --w <VAL>` | Współczynnik bezwładności | `0.5` |
 | `--c1 <VAL>` | Współczynnik kognitywny | `2.0` |
 | `--c2 <VAL>` | Współczynnik społeczny | `2.0` |
@@ -115,36 +111,4 @@ for mode in threads processes channels; do
     ./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f "$FN" --mode "$mode" -t "$t"
   done
 done
-```
-
-### 3. Testy zdalnych wywołań (`rpc`)
-
-Tryb `rpc` wymaga wcześniejszego uruchomienia serwerów roboczych (lokalnie w tle lub na osobnych maszynach w sieci, np. `--rpc-server 0.0.0.0:9001`). Serwery pozostają aktywne między kolejnymi wywołaniami klienta.
-
-```bash
-# 1. Start 4 serwerów RPC lokalnie w tle
-./target/release/porr --rpc-server 127.0.0.1:9001 &
-./target/release/porr --rpc-server 127.0.0.1:9002 &
-./target/release/porr --rpc-server 127.0.0.1:9003 &
-./target/release/porr --rpc-server 127.0.0.1:9004 &
-sleep 0.5
-
-# 2. Test poprawności na 4 serwerach
-./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode rpc \
-  --workers 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
-./target/release/porr -p 200 -d 3 -f penalty --mode rpc \
-  --workers 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
-
-# 3. Benchmark skalowania (p = 1, 2, 4)
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode rpc \
-  --workers 127.0.0.1:9001
-
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode rpc \
-  --workers 127.0.0.1:9001,127.0.0.1:9002
-
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode rpc \
-  --workers 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
-
-# 4. Zatrzymanie lokalnych serwerów
-pkill -f "porr --rpc-server"
 ```
