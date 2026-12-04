@@ -33,10 +33,10 @@ gdzie:
 * $T(n, p)$ — całkowity czas wykonania wersji równoległej dla $p$ wątków (`Total time` dla `--mode threads` lub `--mode channels`, obejmujący również narzut tworzenia wątków i synchronizacji).
 
 Program wypisuje trzy metryki czasowe oraz liczbę wykonanych iteracji:
-* **`Total time`** — całkowity czas wykonania algorytmu (wartość podstawiana do wzoru na $S(n, p)$).
-* **`Seq time`** — łączny czas sekcji nieskalowalnych (walidacja, alokacja struktur wspólnych, końcowe zebranie wyniku; w trybie `channels` również czas sekwencyjnej pracy koordynatora).
-* **`Parallel time`** — czas trwania bloku równoległego (`thread::scope`; w trybie `channels` pomniejszony o czas sekwencyjny koordynatora).
-* **`Iterations`** — faktyczna liczba wykonanych iteracji (do kontroli warunku stopu między uruchomieniami).
+- **`Total time`** — całkowity czas wykonania algorytmu (wartość podstawiana do wzoru na $S(n, p)$).
+- **`Seq time`** — łączny czas części nieskalowalnej i narzutu synchronizacji (`Total time - Parallel time`), obejmujący walidację, alokację struktur, tworzenie i łączenie wątków, redukcję `g_best`, finalizację oraz komunikację (bariery i blokady w `threads` albo kanały i pracę koordynatora w `channels`). W trybie `seq` jest równy `Total time`.
+- **`Parallel time`** — łączny czas czystych obliczeń skalowalnych na pod-roju (inicjalizacja, aktualizacja pozycji i prędkości, lokalne `p_best` oraz sprawdzanie zbieżności, mierzone na wątku `thread_id == 0`). W trybie `seq` wynosi `0`.
+- **`Iterations`** — faktyczna liczba wykonanych iteracji (do kontroli warunku stopu między uruchomieniami).
 
 > **Uwaga do benchmarków:** PSO jest algorytmem stochastycznym, więc kryterium zbieżności `epsilon` może zatrzymywać różne uruchomienia po innej liczbie iteracji. Aby porównać czyste przyspieszenie obliczeń $S(n, p)$ przy identycznej liczbie operacji, w testach wydajnościowych ustawiaj `-e 0` (wymusza wykonanie dokładnie `-m` iteracji).
 

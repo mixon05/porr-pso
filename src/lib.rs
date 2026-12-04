@@ -297,8 +297,6 @@ where
     // =========================================================================
     // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): walidacja i alokacja struktur wspólnych
     // =========================================================================
-    let seq_setup_start = Instant::now();
-
     if num_particles == 0 || dimensions == 0 {
         let elapsed = total_start.elapsed();
         return PsoResult {
@@ -319,12 +317,7 @@ where
         make_result_buffer(num_threads, dimensions),
     ];
     let executed_iters = AtomicUsize::new(0);
-    let seq_setup_time = seq_setup_start.elapsed();
-
-    // =========================================================================
-    // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): wątki współbieżne + SpinBarrier
-    // =========================================================================
-    let par_start = Instant::now();
+    let worker0_compute = Mutex::new(Duration::ZERO);
 
     thread::scope(|s| {
         let base = num_particles / num_threads;
@@ -336,9 +329,20 @@ where
             let results = &results;
             let heuristic_fn = &heuristic_fn;
             let executed_iters = &executed_iters;
+            let worker0_compute = &worker0_compute;
 
             s.spawn(move || {
+                let mut compute_time = Duration::ZERO;
                 let mut rng = rand::rng();
+
+                // =============================================================
+                // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): inicjalizacja pod-roju
+                // =============================================================
+                let t_init = if thread_id == 0 {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 let mut swarm =
                     init_swarm(local_particles, dimensions, config, heuristic_fn, &mut rng);
 
@@ -349,8 +353,13 @@ where
                 let mut g_best_score = f64::INFINITY;
 
                 update_best(&swarm, &mut local_best_pos, &mut local_best_score);
+                if let Some(t) = t_init {
+                    compute_time += t.elapsed();
+                }
 
-                // Zapis wyników początkowych do bufora 0
+                // =============================================================
+                // NARZUT SYNCHRONIZACJI: publikacja początkowego wyniku i bariera
+                // =============================================================
                 {
                     let mut slot = results[0][thread_id].0.lock().unwrap();
                     slot.best_score = local_best_score;
@@ -364,7 +373,9 @@ where
                     let read_buf = iter % 2;
                     let write_buf = 1 - read_buf;
 
-                    // 1. Odczyt z gotowego bufora (przesunięty indeks zmniejsza kolizje locków)
+                    // =========================================================
+                    // CZĘŚĆ NIESKALOWALNA (REDUKCJA g_best): odczyt slotów
+                    // =========================================================
                     let mut all_converged = true;
                     for k in 0..num_threads {
                         let idx = (thread_id + k) % num_threads;
@@ -380,12 +391,24 @@ where
                         break;
                     }
 
-                    // 2. Właściwe obliczenia równoległe na lokalnym pod-roju
+                    // =========================================================
+                    // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): obliczenia na pod-roju
+                    // =========================================================
+                    let t_comp = if thread_id == 0 {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     update_swarm(&mut swarm, &g_best_pos, config, heuristic_fn, &mut rng);
                     update_best(&swarm, &mut local_best_pos, &mut local_best_score);
                     let converged = is_converged(&swarm, config.epsilon);
+                    if let Some(t) = t_comp {
+                        compute_time += t.elapsed();
+                    }
 
-                    // 3. Zapis do drugiego bufora (tylko ten wątek pisze do swojego slotu)
+                    // =========================================================
+                    // NARZUT SYNCHRONIZACJI: zapis wyniku i jedyna bariera
+                    // =========================================================
                     {
                         let mut slot = results[write_buf][thread_id].0.lock().unwrap();
                         slot.converged = converged;
@@ -396,25 +419,20 @@ where
                     }
 
                     iters_done = iter + 1;
-
-                    // Jedyna bariera w całej iteracji
                     spin_barrier_wait(barrier);
                 }
 
                 if thread_id == 0 {
+                    *worker0_compute.lock().unwrap() = compute_time;
                     executed_iters.store(iters_done, Ordering::Relaxed);
                 }
             });
         }
     });
 
-    let parallel_time = par_start.elapsed();
-
     // =========================================================================
     // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): zebranie końcowego wyniku
     // =========================================================================
-    let seq_finalize_start = Instant::now();
-
     let mut g_best_score = f64::INFINITY;
     let mut g_best_pos = vec![0.0; dimensions];
     for buf in results {
@@ -427,8 +445,9 @@ where
         }
     }
 
-    let seq_time = seq_setup_time + seq_finalize_start.elapsed();
     let total_time = total_start.elapsed();
+    let parallel_time = worker0_compute.into_inner().unwrap();
+    let seq_time = total_time.saturating_sub(parallel_time);
 
     PsoResult {
         best_pos: g_best_pos,
@@ -463,10 +482,8 @@ where
     let total_start = Instant::now();
 
     // =========================================================================
-    // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): walidacja i inicjalizacja stanu głównego
+    // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): walidacja i inicjalizacja stanu
     // =========================================================================
-    let seq_setup_start = Instant::now();
-
     if num_particles == 0 || dimensions == 0 {
         let elapsed = total_start.elapsed();
         return PsoResult {
@@ -483,12 +500,7 @@ where
     let mut g_best_pos = vec![0.0; dimensions];
     let mut g_best_score = f64::INFINITY;
     let mut iterations = 0usize;
-    let mut coord_seq_time = seq_setup_start.elapsed();
-
-    // =========================================================================
-    // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): pracownicy sterowani kanałami mpsc
-    // =========================================================================
-    let par_start = Instant::now();
+    let worker0_compute = Mutex::new(Duration::ZERO);
 
     thread::scope(|s| {
         let (tx_res, rx_res) = mpsc::channel::<WorkerMsg>();
@@ -504,9 +516,20 @@ where
 
             let tx_res = tx_res.clone();
             let heuristic_fn = &heuristic_fn;
+            let worker0_compute = &worker0_compute;
 
             s.spawn(move || {
+                let mut compute_time = Duration::ZERO;
                 let mut rng = rand::rng();
+
+                // =============================================================
+                // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): inicjalizacja pod-roju
+                // =============================================================
+                let t_init = if thread_id == 0 {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 let mut swarm =
                     init_swarm(local_particles, dimensions, config, heuristic_fn, &mut rng);
 
@@ -515,6 +538,9 @@ where
                 let mut g_best_local = vec![0.0; dimensions];
 
                 update_best(&swarm, &mut local_best_pos, &mut local_best_score);
+                if let Some(t) = t_init {
+                    compute_time += t.elapsed();
+                }
 
                 let _ = tx_res.send(WorkerMsg {
                     new_best: Some((local_best_pos.clone(), local_best_score)),
@@ -526,43 +552,58 @@ where
                         g_best_local = new_g_best;
                     }
 
+                    // =========================================================
+                    // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): obliczenia na pod-roju
+                    // =========================================================
+                    let t_comp = if thread_id == 0 {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     update_swarm(&mut swarm, &g_best_local, config, heuristic_fn, &mut rng);
-
                     let prev_score = local_best_score;
                     update_best(&swarm, &mut local_best_pos, &mut local_best_score);
+                    let converged = is_converged(&swarm, config.epsilon);
+                    if let Some(t) = t_comp {
+                        compute_time += t.elapsed();
+                    }
+
+                    // =========================================================
+                    // NARZUT KOMUNIKACJI: wysłanie komunikatu do koordynatora
+                    // =========================================================
                     let new_best = if local_best_score < prev_score {
                         Some((local_best_pos.clone(), local_best_score))
                     } else {
                         None
                     };
-
-                    let converged = is_converged(&swarm, config.epsilon);
                     let _ = tx_res.send(WorkerMsg {
                         new_best,
                         converged,
                     });
                 }
+
+                if thread_id == 0 {
+                    *worker0_compute.lock().unwrap() = compute_time;
+                }
             });
         }
         drop(tx_res);
 
-        // 1. Sekwencyjne zebranie początkowego g_best z komunikatów
+        // =====================================================================
+        // CZĘŚĆ SEKWENCYJNA KOORDYNATORA: redukcja g_best i sterowanie kanałami
+        // =====================================================================
         for _ in 0..num_threads {
             let msg = rx_res.recv().unwrap();
-            let t = Instant::now();
             if let Some((pos, score)) = msg.new_best {
                 if score < g_best_score {
                     g_best_score = score;
                     g_best_pos = pos;
                 }
             }
-            coord_seq_time += t.elapsed();
         }
 
-        // 2. Pętla koordynatora (rozsyłanie poleceń i redukcja wyników)
         let mut g_best_changed = true;
         for iter in 0..config.max_iter {
-            let t_send = Instant::now();
             for tx in &tx_cmds {
                 let payload = if g_best_changed {
                     Some(g_best_pos.clone())
@@ -571,14 +612,12 @@ where
                 };
                 tx.send(WorkerCmd::Step(payload)).unwrap();
             }
-            coord_seq_time += t_send.elapsed();
 
             g_best_changed = false;
             let mut all_converged = true;
 
             for _ in 0..num_threads {
                 let msg = rx_res.recv().unwrap();
-                let t_reduce = Instant::now();
                 all_converged &= msg.converged;
                 if let Some((pos, score)) = msg.new_best {
                     if score < g_best_score {
@@ -587,7 +626,6 @@ where
                         g_best_changed = true;
                     }
                 }
-                coord_seq_time += t_reduce.elapsed();
             }
 
             iterations = iter + 1;
@@ -596,23 +634,21 @@ where
             }
         }
 
-        // 3. Zakończenie pracy wątków roboczych
         for tx in &tx_cmds {
             let _ = tx.send(WorkerCmd::Stop);
         }
     });
 
-    let scope_elapsed = par_start.elapsed();
     let total_time = total_start.elapsed();
-    // W wersji kanałowej część czasu w scope to sekwencyjna praca koordynatora
-    let parallel_time = scope_elapsed.saturating_sub(coord_seq_time);
+    let parallel_time = worker0_compute.into_inner().unwrap();
+    let seq_time = total_time.saturating_sub(parallel_time);
 
     PsoResult {
         best_pos: g_best_pos,
         best_score: g_best_score,
         iterations,
         total_time,
-        seq_time: coord_seq_time,
+        seq_time,
         parallel_time,
     }
 }
