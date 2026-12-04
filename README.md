@@ -5,11 +5,14 @@ Proceduralna (bezobiektowa) implementacja algorytmu optymalizacji rojem cząstek
 ## Tryby wykonania
 
 * **`seq`** (`run_pso_seq`) — czysta implementacja sekwencyjna stanowiąca punkt odniesienia $T(n, 1)$.
-* **`threads`** (`run_pso_par`) — zrównoleglenie z wykorzystaniem wątków współbieżnych (`std::thread::scope`) i pamięci dzielonej, zoptymalizowane przez:
-  * podwójne buforowanie (*ping-pong*), redukujące synchronizację do jednej bariery na iterację,
-  * wyrównanie slotów roboczych do rozmiaru linii pamięci podręcznej (`#[repr(align(64))]`), eliminujące *false sharing*,
-  * hybrydową barierę aktywną (`SpinBarrier`) z mechanizmem `yield_now()` po przekroczeniu limitu obrotów.
-* **`channels`** (`run_pso_channels`) — zrównoleglenie oparte na przesyłaniu komunikatów przez kanały (`std::sync::mpsc`) w modelu koordynator–pracownicy (bez `Mutex`, `RwLock` i barier).
+
+**Etap I (wątki i procesy współbieżne):**
+* **`threads`** (`run_pso_par`) — wątki współbieżne (`std::thread::scope`) i pamięć dzielona z podwójnym buforowaniem (*ping-pong*), wyrównaniem linii cache (`#[repr(align(64))]`) oraz hybrydową barierą aktywną (`SpinBarrier`).
+* **`processes`** (`run_pso_processes`) — prawdziwe procesy współbieżne systemu operacyjnego uruchamiane przez `std::process::Command`, komunikujące się z koordynatorem binarnym protokołem przez potoki (`stdin`/`stdout`).
+
+**Etap II (komunikaty i zdalne wywołania):**
+* **`channels`** (`run_pso_channels`) — przesyłanie komunikatów przez kanały (`std::sync::mpsc`) w modelu koordynator–pracownicy (bez `Mutex`, `RwLock` i barier).
+* **`rpc`** (`run_pso_rpc`) — zdalne wywołania procedur (`Init`, `Step`, `Stop`) po sieci TCP (`std::net::TcpStream` / `TcpListener` z `TCP_NODELAY`) na niezależnych serwerach roboczych (lokalnie lub na osobnych maszynach w sieci).
 
 ## Funkcje testowe
 
@@ -58,8 +61,10 @@ Wartości obu norm bliskie `0` potwierdzają zbieżność roju do właściwego m
 | `-p, --particles <N>` | Liczba cząstek w roju | *wymagane* |
 | `-d, --dimensions <D>` | Wymiar przestrzeni | *wymagane* |
 | `-f, --heuristic <FN>` | Funkcja celu (`generalized-rosenbrock` \| `penalty`) | *wymagane* |
-| `--mode <MODE>` | Tryb wykonania (`seq` \| `threads` \| `channels`) | `seq` |
-| `-t, --threads <T>` | Liczba wątków (ignorowana dla `--mode seq`) | `1` |
+| `--mode <MODE>` | Tryb wykonania (`seq` \| `threads` \| `processes` \| `channels` \| `rpc`) | `seq` |
+| `-t, --threads <T>` | Liczba wątków lub procesów (ignorowana dla `seq` i `rpc`) | `1` |
+| `--rpc-server <ADDR>` | Uruchamia proces jako serwer RPC nasłuchujący na `host:port` | *brak* |
+| `--workers <LISTA>` | Adresy serwerów RPC rozdzielone przecinkiem (dla `--mode rpc`) | *brak* |
 | `-w, --w <VAL>` | Współczynnik bezwładności | `0.5` |
 | `--c1 <VAL>` | Współczynnik kognitywny | `2.0` |
 | `--c2 <VAL>` | Współczynnik społeczny | `2.0` |
@@ -76,49 +81,70 @@ Kompilacja z pełną optymalizacją (`--release` jest obowiązkowe przy pomiarac
 cargo build --release
 ```
 
-### 1. Szybki test poprawności (obie funkcje, wszystkie 3 tryby)
+### 1. Szybki test poprawności (tryby lokalne)
 
-Oczekiwane wyniki: `1.000000e0` w `[1.0000, 1.0000, 1.0000]` dla `generalized-rosenbrock` oraz `~1.517934e-5` w `[0.2887, 0.2887, 0.2887]` dla `penalty`.
-
-```bash
-./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode seq
-./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode threads -t 4
-./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode channels -t 4
-
-./target/release/porr -p 200 -d 3 -f penalty --mode seq
-./target/release/porr -p 200 -d 3 -f penalty --mode threads -t 4
-./target/release/porr -p 200 -d 3 -f penalty --mode channels -t 4
-```
-
-### 2. Test przyspieszenia i narzutu synchronizacji
-
-Flaga `-e 0` wymusza stałą liczbę iteracji (`-m 2000`), a wywołanie trybów równoległych z `-t 1` pozwala zmierzyć sam narzut synchronizacji względem czystej wersji sekwencyjnej:
+Oczekiwane wyniki (oraz `Grad norm` i `Error norm` bliskie `0`):
+* `generalized-rosenbrock` ($d = 3$): `1.000000e0` w `[1.0000, 1.0000, 1.0000]`
+* `penalty` ($d = 3$): `~1.517934e-5` w `[0.2887, 0.2887, 0.2887]`
 
 ```bash
-# Punkt odniesienia T(n, 1)
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode seq
+for fn in generalized-rosenbrock penalty; do
+  echo "=== $fn | seq ==="
+  ./target/release/porr -p 200 -d 3 -f "$fn" --mode seq
 
-# Pomiar narzutu synchronizacji na 1 wątku
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode threads -t 1
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode channels -t 1
-
-# Wykonanie równoległe (dostosuj -t do liczby rdzeni z `nproc`)
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode threads -t 4
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode channels -t 4
-```
-
-### 3. Mini-benchmark skalowania (Bash)
-
-Zbiorcze uruchomienie dla obu narzędzi i rosnącej liczby wątków (liczbę rdzeni maszyny można sprawdzić komendą `nproc`, a czas trwania dopasować zmianą `-p` lub `-m`):
-
-```bash
-echo "=== SEQ ==="
-./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode seq
-
-for mode in threads channels; do
-  for t in 1 2 4 8; do
-    echo "=== $mode (t=$t) ==="
-    ./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode "$mode" -t "$t"
+  for mode in threads processes channels; do
+    echo "=== $fn \vert{}$mode (t=4) ==="
+    ./target/release/porr -p 200 -d 3 -f "$fn" --mode "$mode" -t 4
   done
 done
+```
+
+### 2. Benchmark skalowania i narzutu synchronizacji (tryby lokalne)
+
+Flaga `-e 0` wymusza stałą liczbę iteracji (`-m 2000`), dzięki czemu wszystkie warianty wykonują identyczną liczbę operacji. Uruchomienie z `-t 1` pozwala zmierzyć sam narzut synchronizacji/IPC względem czystego `--mode seq` ($T(n, 1)$). Liczbę rdzeni sprawdzisz komendą `nproc`, a czas trwania dopasujesz zmianą `-p` lub `-m`.
+
+```bash
+FN=generalized-rosenbrock # lub: penalty
+
+echo "=== seq — T(n, 1) ==="
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f "$FN" --mode seq
+
+for mode in threads processes channels; do
+  for t in 1 2 4 8; do
+    echo "=== $mode (t=$t) ==="
+    ./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f "$FN" --mode "$mode" -t "$t"
+  done
+done
+```
+
+### 3. Testy zdalnych wywołań (`rpc`)
+
+Tryb `rpc` wymaga wcześniejszego uruchomienia serwerów roboczych (lokalnie w tle lub na osobnych maszynach w sieci, np. `--rpc-server 0.0.0.0:9001`). Serwery pozostają aktywne między kolejnymi wywołaniami klienta.
+
+```bash
+# 1. Start 4 serwerów RPC lokalnie w tle
+./target/release/porr --rpc-server 127.0.0.1:9001 &
+./target/release/porr --rpc-server 127.0.0.1:9002 &
+./target/release/porr --rpc-server 127.0.0.1:9003 &
+./target/release/porr --rpc-server 127.0.0.1:9004 &
+sleep 0.5
+
+# 2. Test poprawności na 4 serwerach
+./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode rpc \
+  --workers 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
+./target/release/porr -p 200 -d 3 -f penalty --mode rpc \
+  --workers 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
+
+# 3. Benchmark skalowania (p = 1, 2, 4)
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode rpc \
+  --workers 127.0.0.1:9001
+
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode rpc \
+  --workers 127.0.0.1:9001,127.0.0.1:9002
+
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode rpc \
+  --workers 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
+
+# 4. Zatrzymanie lokalnych serwerów
+pkill -f "porr --rpc-server"
 ```

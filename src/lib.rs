@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
 
 pub fn generalized_rosenbrock(x: &[f64]) -> f64 {
     let mut sum = 1.0;
@@ -694,6 +697,422 @@ where
     PsoResult {
         best_pos: g_best_pos,
         best_score: g_best_score,
+        iterations,
+        total_time,
+        seq_time,
+        parallel_time,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HeuristicId {
+    GeneralizedRosenbrock = 0,
+    Penalty = 1,
+}
+
+// =============================================================================
+// WSPÓLNY PROTOKÓŁ BINARNY (IPC dla procesów oraz RPC po TCP)
+// =============================================================================
+
+fn write_u8<W: Write>(w: &mut W, val: u8) -> io::Result<()> {
+    w.write_all(&[val])
+}
+
+fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
+    let mut buf = [0u8; 1];
+    r.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+
+fn write_u64<W: Write>(w: &mut W, val: u64) -> io::Result<()> {
+    w.write_all(&val.to_le_bytes())
+}
+
+fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn write_f64<W: Write>(w: &mut W, val: f64) -> io::Result<()> {
+    w.write_all(&val.to_le_bytes())
+}
+
+fn read_f64<R: Read>(r: &mut R) -> io::Result<f64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(f64::from_le_bytes(buf))
+}
+
+fn write_f64_slice<W: Write>(w: &mut W, data: &[f64]) -> io::Result<()> {
+    for &val in data {
+        write_f64(w, val)?;
+    }
+    Ok(())
+}
+
+fn read_f64_slice<R: Read>(r: &mut R, dst: &mut [f64]) -> io::Result<()> {
+    for val in dst.iter_mut() {
+        *val = read_f64(r)?;
+    }
+    Ok(())
+}
+
+/// Pętla robocza wykonywana w procesie potomnym lub zdalnym serwerze RPC.
+/// Obsługuje procedury: 1 = Init, 2 = Step, 0 = Stop.
+fn run_worker_loop<R: Read, W: Write>(reader: &mut R, writer: &mut W) {
+    let Ok(cmd) = read_u8(reader) else {
+        return;
+    };
+    if cmd != 1 {
+        return;
+    }
+
+    let heuristic_id = read_u8(reader).unwrap();
+    let local_particles = read_u64(reader).unwrap() as usize;
+    let dimensions = read_u64(reader).unwrap() as usize;
+    let w = read_f64(reader).unwrap();
+    let c1 = read_f64(reader).unwrap();
+    let c2 = read_f64(reader).unwrap();
+    let epsilon = read_f64(reader).unwrap();
+    let min_bound = read_f64(reader).unwrap();
+    let max_bound = read_f64(reader).unwrap();
+
+    let config = PsoConfig {
+        w,
+        c1,
+        c2,
+        epsilon,
+        max_iter: 0,
+        init_bounds: (min_bound, max_bound),
+    };
+
+    let heuristic_fn: fn(&[f64]) -> f64 = match heuristic_id {
+        0 => generalized_rosenbrock,
+        1 => penalty,
+        _ => panic!("Nieznany identyfikator heurystyki: {heuristic_id}"),
+    };
+
+    // =========================================================================
+    // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): inicjalizacja pod-roju w workerze
+    // =========================================================================
+    let mut rng = rand::rng();
+    let t_init = Instant::now();
+    let mut swarm = init_swarm(local_particles, dimensions, &config, &heuristic_fn, &mut rng);
+
+    let mut local_best_pos = vec![0.0; dimensions];
+    let mut local_best_score = f64::INFINITY;
+    let mut g_best_local = vec![0.0; dimensions];
+    update_best(&swarm, &mut local_best_pos, &mut local_best_score);
+    let init_ns = t_init.elapsed().as_nanos() as u64;
+
+    write_f64(writer, local_best_score).unwrap();
+    write_f64_slice(writer, &local_best_pos).unwrap();
+    write_u64(writer, init_ns).unwrap();
+    writer.flush().unwrap();
+
+    while let Ok(tag) = read_u8(reader) {
+        if tag != 2 {
+            break;
+        }
+        let has_g_best = read_u8(reader).unwrap();
+        if has_g_best == 1 {
+            read_f64_slice(reader, &mut g_best_local).unwrap();
+        }
+
+        // =====================================================================
+        // CZĘŚĆ RÓWNOLEGŁA (SKALOWALNA): krok PSO na lokalnym pod-roju
+        // =====================================================================
+        let t_step = Instant::now();
+        update_swarm(&mut swarm, &g_best_local, &config, &heuristic_fn, &mut rng);
+        let prev_score = local_best_score;
+        update_best(&swarm, &mut local_best_pos, &mut local_best_score);
+        let converged = is_converged(&swarm, config.epsilon);
+        let step_ns = t_step.elapsed().as_nanos() as u64;
+
+        write_u8(writer, u8::from(converged)).unwrap();
+        if local_best_score < prev_score {
+            write_u8(writer, 1).unwrap();
+            write_f64(writer, local_best_score).unwrap();
+            write_f64_slice(writer, &local_best_pos).unwrap();
+        } else {
+            write_u8(writer, 0).unwrap();
+        }
+        write_u64(writer, step_ns).unwrap();
+        writer.flush().unwrap();
+    }
+}
+
+/// Wspólny koordynator rozsyłający wywołania Init/Step/Stop do procesów lub serwerów RPC.
+fn run_pso_coordinator<R: Read, W: Write>(
+    readers: &mut [R],
+    writers: &mut [W],
+    num_particles: usize,
+    dimensions: usize,
+    config: &PsoConfig,
+    heuristic: HeuristicId,
+) -> (Vec<f64>, f64, usize, Duration) {
+    let num_workers = readers.len();
+    let base = num_particles / num_workers;
+    let remainder = num_particles % num_workers;
+
+    // 1. Rozesłanie polecenia Init do wszystkich workerów
+    for (worker_id, writer) in writers.iter_mut().enumerate() {
+        let local_particles = if worker_id < remainder { base + 1 } else { base };
+        write_u8(writer, 1).unwrap();
+        write_u8(writer, heuristic as u8).unwrap();
+        write_u64(writer, local_particles as u64).unwrap();
+        write_u64(writer, dimensions as u64).unwrap();
+        write_f64(writer, config.w).unwrap();
+        write_f64(writer, config.c1).unwrap();
+        write_f64(writer, config.c2).unwrap();
+        write_f64(writer, config.epsilon).unwrap();
+        write_f64(writer, config.init_bounds.0).unwrap();
+        write_f64(writer, config.init_bounds.1).unwrap();
+        writer.flush().unwrap();
+    }
+
+    // 2. Sekwencyjne zebranie początkowego g_best
+    let mut g_best_pos = vec![0.0; dimensions];
+    let mut g_best_score = f64::INFINITY;
+    let mut tmp_pos = vec![0.0; dimensions];
+    let mut worker0_compute_ns = 0u64;
+
+    for (worker_id, reader) in readers.iter_mut().enumerate() {
+        let score = read_f64(reader).unwrap();
+        read_f64_slice(reader, &mut tmp_pos).unwrap();
+        let init_ns = read_u64(reader).unwrap();
+        if worker_id == 0 {
+            worker0_compute_ns += init_ns;
+        }
+        if score < g_best_score {
+            g_best_score = score;
+            g_best_pos.copy_from_slice(&tmp_pos);
+        }
+    }
+
+    // 3. Główna pętla iteracji koordynatora
+    let mut iterations = 0usize;
+    let mut g_best_changed = true;
+
+    for iter in 0..config.max_iter {
+        for writer in writers.iter_mut() {
+            write_u8(writer, 2).unwrap();
+            if g_best_changed {
+                write_u8(writer, 1).unwrap();
+                write_f64_slice(writer, &g_best_pos).unwrap();
+            } else {
+                write_u8(writer, 0).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+
+        g_best_changed = false;
+        let mut all_converged = true;
+
+        for (worker_id, reader) in readers.iter_mut().enumerate() {
+            let converged = read_u8(reader).unwrap() != 0;
+            all_converged &= converged;
+
+            let has_new_best = read_u8(reader).unwrap();
+            if has_new_best == 1 {
+                let score = read_f64(reader).unwrap();
+                read_f64_slice(reader, &mut tmp_pos).unwrap();
+                if score < g_best_score {
+                    g_best_score = score;
+                    g_best_pos.copy_from_slice(&tmp_pos);
+                    g_best_changed = true;
+                }
+            }
+
+            let step_ns = read_u64(reader).unwrap();
+            if worker_id == 0 {
+                worker0_compute_ns += step_ns;
+            }
+        }
+
+        iterations = iter + 1;
+        if all_converged {
+            break;
+        }
+    }
+
+    // 4. Zakończenie sesji we wszystkich workerach
+    for writer in writers.iter_mut() {
+        let _ = write_u8(writer, 0);
+        let _ = writer.flush();
+    }
+
+    (
+        g_best_pos,
+        g_best_score,
+        iterations,
+        Duration::from_nanos(worker0_compute_ns),
+    )
+}
+
+/// Punkt wejścia dla procesu potomnego uruchamianego z flagą `--worker-proc`.
+pub fn run_process_worker() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    run_worker_loop(&mut reader, &mut writer);
+}
+
+pub fn run_pso_processes(
+    num_particles: usize,
+    dimensions: usize,
+    num_processes: usize,
+    config: &PsoConfig,
+    heuristic: HeuristicId,
+) -> PsoResult {
+    let total_start = Instant::now();
+
+    // =========================================================================
+    // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): walidacja i uruchomienie procesów OS
+    // =========================================================================
+    if num_particles == 0 || dimensions == 0 {
+        let elapsed = total_start.elapsed();
+        return PsoResult {
+            best_pos: vec![0.0; dimensions],
+            best_score: f64::INFINITY,
+            iterations: 0,
+            total_time: elapsed,
+            seq_time: elapsed,
+            parallel_time: Duration::ZERO,
+        };
+    }
+
+    let num_processes = num_processes.clamp(1, num_particles);
+    let exe = std::env::current_exe().expect("Nie udało się odczytać ścieżki pliku wykonywalnego");
+
+    let mut children = Vec::with_capacity(num_processes);
+    let mut readers = Vec::with_capacity(num_processes);
+    let mut writers = Vec::with_capacity(num_processes);
+
+    for _ in 0..num_processes {
+        let mut child = Command::new(&exe)
+            .arg("--worker-proc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Nie udało się uruchomić procesu potomnego");
+
+        let child_in = child.stdin.take().unwrap();
+        let child_out = child.stdout.take().unwrap();
+        writers.push(BufWriter::new(child_in));
+        readers.push(BufReader::new(child_out));
+        children.push(child);
+    }
+
+    let (best_pos, best_score, iterations, parallel_time) = run_pso_coordinator(
+        &mut readers,
+        &mut writers,
+        num_particles,
+        dimensions,
+        config,
+        heuristic,
+    );
+
+    // Zamknięcie potoków i poczekanie na zakończenie wszystkich procesów potomnych
+    drop(writers);
+    drop(readers);
+    for mut child in children {
+        let _ = child.wait();
+    }
+
+    let total_time = total_start.elapsed();
+    let seq_time = total_time.saturating_sub(parallel_time);
+
+    PsoResult {
+        best_pos,
+        best_score,
+        iterations,
+        total_time,
+        seq_time,
+        parallel_time,
+    }
+}
+
+/// Serwer RPC nasłuchujący na wskazanym adresie (np. `0.0.0.0:9001`).
+/// Po obsłużeniu jednego uruchomienia wraca do nasłuchiwania kolejnego klienta.
+pub fn run_rpc_server(addr: &str) {
+    let listener = TcpListener::bind(addr).expect("Nie udało się uruchomić serwera RPC");
+    println!("RPC worker nasłuchuje na {addr}");
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let reader_stream = stream.try_clone().expect("Nie udało się sklonować gniazda TCP");
+        let mut reader = BufReader::new(reader_stream);
+        let mut writer = BufWriter::new(stream);
+        run_worker_loop(&mut reader, &mut writer);
+    }
+}
+
+pub fn run_pso_rpc(
+    num_particles: usize,
+    dimensions: usize,
+    worker_addrs: &[String],
+    config: &PsoConfig,
+    heuristic: HeuristicId,
+) -> PsoResult {
+    let total_start = Instant::now();
+
+    // =========================================================================
+    // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): walidacja i nawiązanie połączeń TCP
+    // =========================================================================
+    if num_particles == 0 || dimensions == 0 {
+        let elapsed = total_start.elapsed();
+        return PsoResult {
+            best_pos: vec![0.0; dimensions],
+            best_score: f64::INFINITY,
+            iterations: 0,
+            total_time: elapsed,
+            seq_time: elapsed,
+            parallel_time: Duration::ZERO,
+        };
+    }
+
+    assert!(
+        !worker_addrs.is_empty(),
+        "Tryb RPC wymaga podania co najmniej jednego adresu w --workers"
+    );
+
+    let num_workers = worker_addrs.len().clamp(1, num_particles);
+    let mut readers = Vec::with_capacity(num_workers);
+    let mut writers = Vec::with_capacity(num_workers);
+
+    for addr in &worker_addrs[..num_workers] {
+        let stream = TcpStream::connect(addr)
+            .unwrap_or_else(|e| panic!("Nie udało się połączyć z workerem RPC {addr}: {e}"));
+        let _ = stream.set_nodelay(true);
+        let reader_stream = stream.try_clone().unwrap();
+        readers.push(BufReader::new(reader_stream));
+        writers.push(BufWriter::new(stream));
+    }
+
+    let (best_pos, best_score, iterations, parallel_time) = run_pso_coordinator(
+        &mut readers,
+        &mut writers,
+        num_particles,
+        dimensions,
+        config,
+        heuristic,
+    );
+
+    drop(writers);
+    drop(readers);
+
+    let total_time = total_start.elapsed();
+    let seq_time = total_time.saturating_sub(parallel_time);
+
+    PsoResult {
+        best_pos,
+        best_score,
         iterations,
         total_time,
         seq_time,
