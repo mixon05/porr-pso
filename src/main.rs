@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use porr::{PsoConfig, penalty, generalized_rosenbrock, run_pso_seq};
+use porr::{PsoConfig, generalized_rosenbrock, penalty, run_pso_par, run_pso_seq};
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -43,6 +43,10 @@ pub struct Args {
     /// Górna granica losowania pozycji początkowych
     #[arg(long, default_value_t = PsoConfig::default().init_bounds.1, allow_hyphen_values = true)]
     max_bound: f64,
+
+    /// Liczba wątków
+    #[arg(short, long, default_value_t = 1)]
+    threads: usize,
 }
 
 #[derive(ValueEnum, Clone, Debug)]
@@ -65,12 +69,22 @@ fn main() {
 
     let start = Instant::now();
 
-    let (best_pos, best_score) = match args.heuristic {
-        Heuristic::GeneralizedRosenbrock => {
+    let (best_pos, best_score) = match (args.heuristic, args.threads <= 1) {
+        (Heuristic::GeneralizedRosenbrock, true) => {
             run_pso_seq(args.particles, args.dimensions, &config, generalized_rosenbrock)
         }
-        Heuristic::Penalty => {
+        (Heuristic::GeneralizedRosenbrock, false) => run_pso_par(
+            args.particles,
+            args.dimensions,
+            args.threads,
+            &config,
+            generalized_rosenbrock,
+        ),
+        (Heuristic::Penalty, true) => {
             run_pso_seq(args.particles, args.dimensions, &config, penalty)
+        }
+        (Heuristic::Penalty, false) => {
+            run_pso_par(args.particles, args.dimensions, args.threads, &config, penalty)
         }
     };
 
