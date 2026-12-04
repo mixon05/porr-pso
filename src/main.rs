@@ -2,8 +2,7 @@ use clap::{Parser, ValueEnum};
 use porr::{
     HeuristicId, PsoConfig, PsoResult, generalized_rosenbrock, generalized_rosenbrock_error_norm,
     generalized_rosenbrock_grad_norm, penalty, penalty_error_norm, penalty_grad_norm,
-    run_process_worker, run_pso_channels, run_pso_par, run_pso_processes, run_pso_rpc, run_pso_seq,
-    run_rpc_server,
+    run_process_worker, run_pso_channels, run_pso_par, run_pso_processes, run_pso_seq,
 };
 
 #[derive(Parser)]
@@ -12,20 +11,16 @@ pub struct Args {
     #[arg(long, hide = true)]
     worker_proc: bool,
 
-    /// Uruchom jako zdalny serwer RPC pod wskazanym adresem (np. 127.0.0.1:9001 lub 0.0.0.0:9001)
-    #[arg(long, value_name = "ADDR")]
-    rpc_server: Option<String>,
-
     /// Liczba cząstek w roju
-    #[arg(short, long, required_unless_present_any = ["worker_proc", "rpc_server"])]
+    #[arg(short, long, required_unless_present = "worker_proc")]
     particles: Option<usize>,
 
     /// Wymiar przestrzeni
-    #[arg(short, long, required_unless_present_any = ["worker_proc", "rpc_server"])]
+    #[arg(short, long, required_unless_present = "worker_proc")]
     dimensions: Option<usize>,
 
     /// Funkcja heurystyczna
-    #[arg(short = 'f', long, required_unless_present_any = ["worker_proc", "rpc_server"])]
+    #[arg(short = 'f', long, required_unless_present = "worker_proc")]
     heuristic: Option<Heuristic>,
 
     /// Tryb wykonania (sekwencyjny lub wybrane narzędzie równoległe)
@@ -64,9 +59,6 @@ pub struct Args {
     #[arg(short, long, default_value_t = 1)]
     threads: usize,
 
-    /// Lista adresów serwerów RPC rozdzielonych przecinkiem (np. 127.0.0.1:9001,127.0.0.1:9002)
-    #[arg(long, value_delimiter = ',')]
-    workers: Vec<String>,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -81,7 +73,6 @@ pub enum Mode {
     Threads,
     Processes,
     Channels,
-    Rpc,
 }
 
 fn run_with_mode<F>(
@@ -104,7 +95,6 @@ where
         Mode::Channels => {
             run_pso_channels(particles, dimensions, args.threads, config, heuristic_fn)
         }
-        Mode::Rpc => run_pso_rpc(particles, dimensions, &args.workers, config, heuristic_id),
     }
 }
 
@@ -116,15 +106,6 @@ fn main() {
         return;
     }
 
-    if let Some(addr) = &args.rpc_server {
-        run_rpc_server(addr);
-        return;
-    }
-
-    if matches!(args.mode, Mode::Rpc) && args.workers.is_empty() {
-        eprintln!("Błąd: dla --mode rpc musisz podać adresy workerów przez --workers host:port,...");
-        std::process::exit(1);
-    }
 
     let particles = args.particles.unwrap();
     let dimensions = args.dimensions.unwrap();
@@ -171,7 +152,6 @@ fn main() {
 
     let worker_count = match args.mode {
         Mode::Seq => 1,
-        Mode::Rpc => args.workers.len(),
         Mode::Threads | Mode::Processes | Mode::Channels => args.threads,
     };
 

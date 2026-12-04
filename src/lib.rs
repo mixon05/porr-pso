@@ -4,7 +4,6 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 
 pub fn generalized_rosenbrock(x: &[f64]) -> f64 {
@@ -1021,91 +1020,6 @@ pub fn run_pso_processes(
     for mut child in children {
         let _ = child.wait();
     }
-
-    let total_time = total_start.elapsed();
-    let seq_time = total_time.saturating_sub(parallel_time);
-
-    PsoResult {
-        best_pos,
-        best_score,
-        iterations,
-        total_time,
-        seq_time,
-        parallel_time,
-    }
-}
-
-/// Serwer RPC nasłuchujący na wskazanym adresie (np. `0.0.0.0:9001`).
-/// Po obsłużeniu jednego uruchomienia wraca do nasłuchiwania kolejnego klienta.
-pub fn run_rpc_server(addr: &str) {
-    let listener = TcpListener::bind(addr).expect("Nie udało się uruchomić serwera RPC");
-    println!("RPC worker nasłuchuje na {addr}");
-
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
-        };
-        let _ = stream.set_nodelay(true);
-        let reader_stream = stream.try_clone().expect("Nie udało się sklonować gniazda TCP");
-        let mut reader = BufReader::new(reader_stream);
-        let mut writer = BufWriter::new(stream);
-        run_worker_loop(&mut reader, &mut writer);
-    }
-}
-
-pub fn run_pso_rpc(
-    num_particles: usize,
-    dimensions: usize,
-    worker_addrs: &[String],
-    config: &PsoConfig,
-    heuristic: HeuristicId,
-) -> PsoResult {
-    let total_start = Instant::now();
-
-    // =========================================================================
-    // CZĘŚĆ SEKWENCYJNA (NIESKALOWALNA): walidacja i nawiązanie połączeń TCP
-    // =========================================================================
-    if num_particles == 0 || dimensions == 0 {
-        let elapsed = total_start.elapsed();
-        return PsoResult {
-            best_pos: vec![0.0; dimensions],
-            best_score: f64::INFINITY,
-            iterations: 0,
-            total_time: elapsed,
-            seq_time: elapsed,
-            parallel_time: Duration::ZERO,
-        };
-    }
-
-    assert!(
-        !worker_addrs.is_empty(),
-        "Tryb RPC wymaga podania co najmniej jednego adresu w --workers"
-    );
-
-    let num_workers = worker_addrs.len().clamp(1, num_particles);
-    let mut readers = Vec::with_capacity(num_workers);
-    let mut writers = Vec::with_capacity(num_workers);
-
-    for addr in &worker_addrs[..num_workers] {
-        let stream = TcpStream::connect(addr)
-            .unwrap_or_else(|e| panic!("Nie udało się połączyć z workerem RPC {addr}: {e}"));
-        let _ = stream.set_nodelay(true);
-        let reader_stream = stream.try_clone().unwrap();
-        readers.push(BufReader::new(reader_stream));
-        writers.push(BufWriter::new(stream));
-    }
-
-    let (best_pos, best_score, iterations, parallel_time) = run_pso_coordinator(
-        &mut readers,
-        &mut writers,
-        num_particles,
-        dimensions,
-        config,
-        heuristic,
-    );
-
-    drop(writers);
-    drop(readers);
 
     let total_time = total_start.elapsed();
     let seq_time = total_time.saturating_sub(parallel_time);
