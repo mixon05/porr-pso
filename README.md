@@ -1,0 +1,113 @@
+# PORR — Równoległy algorytm PSO (Particle Swarm Optimization)
+
+Proceduralna (bezobiektowa) implementacja algorytmu optymalizacji rojem cząstek (PSO) w języku Rust, przygotowana w wersji sekwencyjnej oraz dwóch wariantach równoległych korzystających ze wspólnej bazy obliczeniowej (`init_swarm`, `update_swarm`, `update_best`, `is_converged`).
+
+## Tryby wykonania
+
+* **`seq`** (`run_pso_seq`) — czysta implementacja sekwencyjna stanowiąca punkt odniesienia $T(n, 1)$.
+* **`threads`** (`run_pso_par`) — zrównoleglenie z wykorzystaniem wątków współbieżnych (`std::thread::scope`) i pamięci dzielonej, zoptymalizowane przez:
+  * podwójne buforowanie (*ping-pong*), redukujące synchronizację do jednej bariery na iterację,
+  * wyrównanie slotów roboczych do rozmiaru linii pamięci podręcznej (`#[repr(align(64))]`), eliminujące *false sharing*,
+  * hybrydową barierę aktywną (`SpinBarrier`) z mechanizmem `yield_now()` po przekroczeniu limitu obrotów.
+* **`channels`** (`run_pso_channels`) — zrównoleglenie oparte na przesyłaniu komunikatów przez kanały (`std::sync::mpsc`) w modelu koordynator–pracownicy (bez `Mutex`, `RwLock` i barier).
+
+## Funkcje testowe
+
+* **`generalized-rosenbrock`**:
+  $$f(x) = 1 + \sum_{i=2}^{d} \left[100(x_i - x_{i-1}^2)^2 + (1 - x_{i-1})^2\right]$$
+  Minimum globalne: $x^* = (1, 1, \dots, 1)$, $f(x^*) = 1.0$.
+* **`penalty`**:
+  $$f(x) = \sum_{i=1}^{d} \frac{(x_i - 1)^2}{10^5} + \left(\sum_{i=1}^{d} x_i^2 - 0.25\right)^2$$
+  Minimum globalne leży w pobliżu sfery $\sum_{i=1}^{d} x_i^2 = 0.25$ (dla $d = 3$: $x^* \approx (0.2887, 0.2887, 0.2887)$, $f(x^*) \approx 1.517934 \times 10^{-5}$).
+
+## Pomiar czasu i wzór na przyspieszenie
+
+Przyspieszenie wyznaczane jest zgodnie ze wzorem:
+
+$$S(n, p) = \frac{T(n, 1)}{T(n, p)}$$
+
+gdzie:
+* $n$ — rozmiar problemu (np. liczba cząstek `-p` przy ustalonym wymiarze `-d`),
+* $p$ — liczba wątków roboczych (`-t`),
+* $T(n, 1)$ — całkowity czas wykonania wersji sekwencyjnej (`Total time` dla `--mode seq`),
+* $T(n, p)$ — całkowity czas wykonania wersji równoległej dla $p$ wątków (`Total time` dla `--mode threads` lub `--mode channels`, obejmujący również narzut tworzenia wątków i synchronizacji).
+
+Program wypisuje trzy metryki czasowe oraz liczbę wykonanych iteracji:
+* **`Total time`** — całkowity czas wykonania algorytmu (wartość podstawiana do wzoru na $S(n, p)$).
+* **`Seq time`** — łączny czas sekcji nieskalowalnych (walidacja, alokacja struktur wspólnych, końcowe zebranie wyniku; w trybie `channels` również czas sekwencyjnej pracy koordynatora).
+* **`Parallel time`** — czas trwania bloku równoległego (`thread::scope`; w trybie `channels` pomniejszony o czas sekwencyjny koordynatora).
+* **`Iterations`** — faktyczna liczba wykonanych iteracji (do kontroli warunku stopu między uruchomieniami).
+
+> **Uwaga do benchmarków:** PSO jest algorytmem stochastycznym, więc kryterium zbieżności `epsilon` może zatrzymywać różne uruchomienia po innej liczbie iteracji. Aby porównać czyste przyspieszenie obliczeń $S(n, p)$ przy identycznej liczbie operacji, w testach wydajnościowych ustawiaj `-e 0` (wymusza wykonanie dokładnie `-m` iteracji).
+
+## Argumenty CLI
+
+| Flaga | Opis | Wartość domyślna |
+| :--- | :--- | :--- |
+| `-p, --particles <N>` | Liczba cząstek w roju | *wymagane* |
+| `-d, --dimensions <D>` | Wymiar przestrzeni | *wymagane* |
+| `-f, --heuristic <FN>` | Funkcja celu (`generalized-rosenbrock` \| `penalty`) | *wymagane* |
+| `--mode <MODE>` | Tryb wykonania (`seq` \| `threads` \| `channels`) | `seq` |
+| `-t, --threads <T>` | Liczba wątków (ignorowana dla `--mode seq`) | `1` |
+| `-w, --w <VAL>` | Współczynnik bezwładności | `0.5` |
+| `--c1 <VAL>` | Współczynnik kognitywny | `2.0` |
+| `--c2 <VAL>` | Współczynnik społeczny | `2.0` |
+| `-e, --epsilon <VAL>` | Próg zatrzymania dla maksymalnej prędkości ($L_\infty$) | `1e-6` |
+| `-m, --max-iter <N>` | Maksymalna liczba iteracji | `10000` |
+| `--min-bound <VAL>` | Dolna granica losowania pozycji początkowych | `-5.0` |
+| `--max-bound <VAL>` | Górna granica losowania pozycji początkowych | `5.0` |
+
+## Kompilacja i testy
+
+Kompilacja z pełną optymalizacją (`--release` jest obowiązkowe przy pomiarach czasu):
+
+```bash
+cargo build --release
+```
+
+### 1. Szybki test poprawności (obie funkcje, wszystkie 3 tryby)
+
+Oczekiwane wyniki: `1.000000e0` w `[1.0000, 1.0000, 1.0000]` dla `generalized-rosenbrock` oraz `~1.517934e-5` w `[0.2887, 0.2887, 0.2887]` dla `penalty`.
+
+```bash
+./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode seq
+./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode threads -t 4
+./target/release/porr -p 200 -d 3 -f generalized-rosenbrock --mode channels -t 4
+
+./target/release/porr -p 200 -d 3 -f penalty --mode seq
+./target/release/porr -p 200 -d 3 -f penalty --mode threads -t 4
+./target/release/porr -p 200 -d 3 -f penalty --mode channels -t 4
+```
+
+### 2. Test przyspieszenia i narzutu synchronizacji
+
+Flaga `-e 0` wymusza stałą liczbę iteracji (`-m 2000`), a wywołanie trybów równoległych z `-t 1` pozwala zmierzyć sam narzut synchronizacji względem czystej wersji sekwencyjnej:
+
+```bash
+# Punkt odniesienia T(n, 1)
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode seq
+
+# Pomiar narzutu synchronizacji na 1 wątku
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode threads -t 1
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode channels -t 1
+
+# Wykonanie równoległe (dostosuj -t do liczby rdzeni z `nproc`)
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode threads -t 4
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f generalized-rosenbrock --mode channels -t 4
+```
+
+### 3. Mini-benchmark skalowania (Bash)
+
+Zbiorcze uruchomienie dla obu narzędzi i rosnącej liczby wątków (liczbę rdzeni maszyny można sprawdzić komendą `nproc`, a czas trwania dopasować zmianą `-p` lub `-m`):
+
+```bash
+echo "=== SEQ ==="
+./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode seq
+
+for mode in threads channels; do
+  for t in 1 2 4 8; do
+    echo "=== $mode (t=$t) ==="
+    ./target/release/porr -p 20000 -d 30 -m 2000 -e 0 -f penalty --mode "$mode" -t "$t"
+  done
+done
+```

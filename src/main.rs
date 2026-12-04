@@ -1,6 +1,8 @@
 use clap::{Parser, ValueEnum};
-use porr::{PsoConfig, generalized_rosenbrock, penalty, run_pso_par, run_pso_seq};
-use std::time::Instant;
+use porr::{
+    PsoConfig, PsoResult, generalized_rosenbrock, penalty, run_pso_channels, run_pso_par,
+    run_pso_seq,
+};
 
 #[derive(Parser)]
 pub struct Args {
@@ -15,6 +17,10 @@ pub struct Args {
     /// Funkcja heurystyczna
     #[arg(short = 'f', long)]
     heuristic: Heuristic,
+
+    /// Tryb wykonania (sekwencyjny lub wybrane narzędzie równoległe)
+    #[arg(long, value_enum, default_value_t = Mode::Seq)]
+    mode: Mode,
 
     /// Współczynnik bezwładności (w)
     #[arg(short, long, default_value_t = PsoConfig::default().w)]
@@ -44,15 +50,37 @@ pub struct Args {
     #[arg(long, default_value_t = PsoConfig::default().init_bounds.1, allow_hyphen_values = true)]
     max_bound: f64,
 
-    /// Liczba wątków
+    /// Liczba wątków (ignorowana dla --mode seq)
     #[arg(short, long, default_value_t = 1)]
     threads: usize,
 }
 
-#[derive(ValueEnum, Clone, Debug)]
+#[derive(ValueEnum, Clone, Copy, Debug)]
 pub enum Heuristic {
     GeneralizedRosenbrock,
     Penalty,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum Mode {
+    Seq,
+    Threads,
+    Channels,
+}
+
+fn run_with_mode<F>(args: &Args, config: &PsoConfig, heuristic_fn: F) -> PsoResult
+where
+    F: Fn(&[f64]) -> f64 + Sync,
+{
+    match args.mode {
+        Mode::Seq => run_pso_seq(args.particles, args.dimensions, config, heuristic_fn),
+        Mode::Threads => {
+            run_pso_par(args.particles, args.dimensions, args.threads, config, heuristic_fn)
+        }
+        Mode::Channels => {
+            run_pso_channels(args.particles, args.dimensions, args.threads, config, heuristic_fn)
+        }
+    }
 }
 
 fn main() {
@@ -67,32 +95,18 @@ fn main() {
         init_bounds: (args.min_bound, args.max_bound),
     };
 
-    let start = Instant::now();
-
-    let (best_pos, best_score) = match (args.heuristic, args.threads <= 1) {
-        (Heuristic::GeneralizedRosenbrock, true) => {
-            run_pso_seq(args.particles, args.dimensions, &config, generalized_rosenbrock)
-        }
-        (Heuristic::GeneralizedRosenbrock, false) => run_pso_par(
-            args.particles,
-            args.dimensions,
-            args.threads,
-            &config,
-            generalized_rosenbrock,
-        ),
-        (Heuristic::Penalty, true) => {
-            run_pso_seq(args.particles, args.dimensions, &config, penalty)
-        }
-        (Heuristic::Penalty, false) => {
-            run_pso_par(args.particles, args.dimensions, args.threads, &config, penalty)
-        }
+    let res = match args.heuristic {
+        Heuristic::GeneralizedRosenbrock => run_with_mode(&args, &config, generalized_rosenbrock),
+        Heuristic::Penalty => run_with_mode(&args, &config, penalty),
     };
 
-    let elapsed = start.elapsed();
-
-    println!("Best score: {:.6e}", best_score);
-    if best_pos.len() <= 10 {
-        println!("Best pos:   {:.4?}", best_pos);
+    println!("Mode:          {:?} (threads: {})", args.mode, args.threads);
+    println!("Iterations:    {}", res.iterations);
+    println!("Best score:    {:.6e}", res.best_score);
+    if res.best_pos.len() <= 10 {
+        println!("Best pos:      {:.4?}", res.best_pos);
     }
-    println!("Elapsed:    {:?}", elapsed);
+    println!("Total time:    {:?}", res.total_time);
+    println!("Seq time:      {:?}", res.seq_time);
+    println!("Parallel time: {:?}", res.parallel_time);
 }
